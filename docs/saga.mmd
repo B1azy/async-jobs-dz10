@@ -1,0 +1,19 @@
+flowchart TD
+    Start([POST /jobs]) --> S1[Шаг 1: Service A<br/>INSERT jobs: ACCEPTED<br/>INSERT outbox: JobAccepted]
+    S1 -->|Outbox relay| Q1[(RabbitMQ tasks)]
+    Q1 --> S2[Шаг 2: Service B<br/>INSERT reservations: RESERVED<br/>INSERT outbox: ResourcesReserved]
+    S2 -->|Outbox relay| Q2[(RabbitMQ results)]
+    Q2 --> A1[Service A принимает ResourcesReserved<br/>processed_events + outbox ExecuteJob]
+    A1 -->|Outbox relay| Q1
+    Q1 --> S3[Шаг 3: Service B<br/>ExecuteJob: обработка<br/>INSERT job_results: VALID<br/>INSERT outbox: JobCompleted]
+    S3 -->|Outbox relay| Q2
+    Q2 --> Done[Service A: DONE<br/>GET /jobs/{id} возвращает result]
+
+    S3 -. бизнес-ошибка .-> Fail[Service B фиксирует JobFailed в outbox]
+    Fail --> CompA[Service A: COMPENSATING<br/>выбирает обратный шаг]
+    CompA -->|Результат уже создан| Inv[InvalidateResult]
+    CompA -->|Результата ещё нет| Rel[ReleaseReservation]
+    Inv --> InvB[Service B: job_results = INVALIDATED<br/>outbox JobResultInvalidated]
+    InvB --> Rel
+    Rel --> RelB[Service B: reservations = RELEASED<br/>outbox ReservationReleased]
+    RelB --> Cancel[Service A: CANCELLED]

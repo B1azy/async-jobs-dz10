@@ -7,11 +7,13 @@ import random
 import signal
 import threading
 import time
-import uuid
 from datetime import datetime, timezone
 from typing import Any
 
 import pika
+
+from app import db
+from app.outbox import publish_pending_rows
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
@@ -29,13 +31,7 @@ MIN_PROCESSING_SECONDS = float(os.getenv("MIN_PROCESSING_SECONDS", "2.0"))
 MAX_PROCESSING_SECONDS = float(os.getenv("MAX_PROCESSING_SECONDS", "3.0"))
 
 shutdown = threading.Event()
-
-
-processed_jobs: dict[str, dict[str, Any]] = {}
-
-
-def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+FAIL_TOPIC_CONTAINS = os.getenv("FAIL_TOPIC_CONTAINS", "").strip()
 
 
 def rabbitmq_parameters() -> pika.ConnectionParameters:
@@ -56,49 +52,103 @@ def declare_queues(channel: pika.adapters.blocking_connection.BlockingChannel) -
     channel.queue_declare(queue=RESULTS_QUEUE, durable=True)
 
 
-def process_task(task: dict[str, Any]) -> dict[str, Any]:
-    """Выполняет задачу; повтор в рамках жизни процесса использует сохранённый результат."""
-    job_id = str(task["id"])
-    cached_event = processed_jobs.get(job_id)
-    if cached_event is not None:
-        logger.warning("Повторная доставка jobId=%s: использую сохранённый результат", job_id)
-        return cached_event
-
-    topic = str(task.get("topic", "Без темы"))
-    delay = random.uniform(MIN_PROCESSING_SECONDS, MAX_PROCESSING_SECONDS)
-    logger.info("Начинаю задачу jobId=%s, тема=%r; задержка %.2f сек.", job_id, topic, delay)
-    time.sleep(delay)
-
-    result_event = {
-        "eventId": str(uuid.uuid4()),
-        "eventType": "JobCompleted",
-        "id": job_id,
-        "result": f"Задача «{topic}» успешно обработана сервисом B",
-        "completedAt": utc_now(),
-    }
-    processed_jobs[job_id] = result_event
-    logger.info("Задача обработана: jobId=%s", job_id)
-    return result_event
-
-
-def publish_result(channel: pika.adapters.blocking_connection.BlockingChannel, event: dict[str, Any]) -> None:
+def publish_outbox_row(channel: pika.adapters.blocking_connection.BlockingChannel, row: dict[str, Any]) -> None:
     published = channel.basic_publish(
         exchange="",
-        routing_key=RESULTS_QUEUE,
-        body=json.dumps(event, ensure_ascii=False).encode("utf-8"),
+        routing_key=row["destination"],
+        body=json.dumps(row["payload"], ensure_ascii=False).encode("utf-8"),
         properties=pika.BasicProperties(
             content_type="application/json",
             delivery_mode=pika.DeliveryMode.Persistent,
-            message_id=event["eventId"],
-            type=event["eventType"],
+            message_id=row["id"],
+            type=row["event_type"],
         ),
         mandatory=True,
     )
     if published is False:
-        raise RuntimeError("RabbitMQ не подтвердил публикацию JobCompleted")
+        raise RuntimeError(f"RabbitMQ не подтвердил outbox-событие {row['id']}")
+
+
+def run_outbox_relay() -> None:
+    """Publish pending outbox rows; a crash before mark causes safe redelivery."""
+    while not shutdown.is_set():
+        connection: pika.BlockingConnection | None = None
+        try:
+            rows = db.get_pending_outbox("service-b")
+            if not rows:
+                shutdown.wait(0.25)
+                continue
+
+            connection = pika.BlockingConnection(rabbitmq_parameters())
+            channel = connection.channel()
+            declare_queues(channel)
+            channel.confirm_delivery()
+            publish_pending_rows(
+                rows,
+                lambda row: publish_outbox_row(channel, row),
+                db.mark_outbox_published,
+            )
+            for row in rows:
+                logger.info("Outbox опубликован: event=%s id=%s", row["event_type"], row["id"])
+        except Exception:
+            if not shutdown.is_set():
+                logger.exception("Ошибка outbox relay сервиса B; повтор через 2 сек.")
+                shutdown.wait(2)
+        finally:
+            if connection is not None and connection.is_open:
+                try:
+                    connection.close()
+                except Exception:
+                    logger.exception("Ошибка закрытия соединения relay")
+
+
+def process_task(task: dict[str, Any]) -> None:
+    """Execute a previously reserved job and persist result+outbox atomically."""
+    job_id = str(task["id"])
+    if db.has_completed_result(job_id):
+        logger.info("Повторная задача %s уже завершена в PostgreSQL; обработка пропущена", job_id)
+        return
+    if db.has_failed_job(job_id):
+        logger.info("Задача %s уже завершилась ошибкой; повторная обработка пропущена", job_id)
+        return
+
+    if not db.has_reservation(job_id):
+        raise RuntimeError(f"Для jobId={job_id} ещё не зарезервирован ресурс")
+
+    topic = str(task.get("topic", "Без темы"))
+    if FAIL_TOPIC_CONTAINS and FAIL_TOPIC_CONTAINS in topic:
+        reason = f"Тема содержит тестовый маркер ошибки: {FAIL_TOPIC_CONTAINS}"
+        db.save_failure_and_outbox(job_id, reason)
+        logger.error("Тестовая ошибка сохранена и отправлена в outbox: jobId=%s", job_id)
+        return
+
+    delay = random.uniform(MIN_PROCESSING_SECONDS, MAX_PROCESSING_SECONDS)
+    logger.info("Начинаю задачу jobId=%s, тема=%r; задержка %.2f сек.", job_id, topic, delay)
+    time.sleep(delay)
+
+    result = f"Задача «{topic}» успешно обработана сервисом B"
+    saved = db.save_result_and_outbox(job_id, result, datetime.now(timezone.utc))
+    if saved:
+        logger.info("Результат и JobCompleted outbox сохранены одной транзакцией: jobId=%s", job_id)
+    else:
+        logger.info("Результат jobId=%s уже существует; повторная запись пропущена", job_id)
+
+
+def handle_compensation(task: dict[str, Any]) -> None:
+    job_id = str(task["id"])
+    event_type = task.get("eventType")
+    if event_type == "ReleaseReservation":
+        changed = db.release_reservation_and_outbox(job_id)
+        logger.info("Компенсация ReleaseReservation jobId=%s changed=%s", job_id, changed)
+    elif event_type == "InvalidateResult":
+        changed = db.invalidate_result_and_outbox(job_id)
+        logger.info("Компенсация InvalidateResult jobId=%s changed=%s", job_id, changed)
 
 
 def run_worker() -> None:
+    relay_thread = threading.Thread(target=run_outbox_relay, name="outbox-relay-b", daemon=True)
+    relay_thread.start()
+
     while not shutdown.is_set():
         connection: pika.BlockingConnection | None = None
         try:
@@ -113,23 +163,34 @@ def run_worker() -> None:
                     task = json.loads(body.decode("utf-8"))
                     if not isinstance(task, dict):
                         raise ValueError("Сообщение должно быть JSON-объектом")
-                    if task.get("eventType") != "JobAccepted":
-                        logger.warning("Неизвестный тип сообщения: %s", task.get("eventType"))
-                        ch.basic_ack(delivery_tag=method.delivery_tag)
-                        return
-                    if not task.get("id") or "topic" not in task:
-                        raise ValueError("В сообщении отсутствуют id или topic")
+                    event_type = task.get("eventType")
+                    if not task.get("id"):
+                        raise ValueError("В сообщении отсутствует id")
 
-                    result_event = process_task(task)
-                    # Сначала подтверждаем публикацию результата, затем ACK исходной задачи.
-                    publish_result(ch, result_event)
-                    ch.basic_ack(delivery_tag=method.delivery_tag)
-                    logger.info("JobCompleted отправлен в '%s'; исходная задача ACK", RESULTS_QUEUE)
+                    if event_type == "JobAccepted":
+                        if "topic" not in task:
+                            raise ValueError("В JobAccepted отсутствует topic")
+                        created = db.reserve_job_once(str(task["id"]))
+                        logger.info(
+                            "Резервирование ресурса для jobId=%s created=%s",
+                            task["id"], created,
+                        )
+                        ch.basic_ack(delivery_tag=method.delivery_tag)
+                    elif event_type == "ExecuteJob":
+                        process_task(task)
+                        ch.basic_ack(delivery_tag=method.delivery_tag)
+                        logger.info("ExecuteJob подтверждён ACK: jobId=%s", task["id"])
+                    elif event_type in {"ReleaseReservation", "InvalidateResult"}:
+                        handle_compensation(task)
+                        ch.basic_ack(delivery_tag=method.delivery_tag)
+                    else:
+                        logger.warning("Неизвестный тип команды: %s", event_type)
+                        ch.basic_ack(delivery_tag=method.delivery_tag)
                 except (json.JSONDecodeError, UnicodeDecodeError, ValueError, KeyError):
                     logger.exception("Некорректная задача; отклоняем без повторной доставки")
                     ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
                 except Exception:
-                    logger.exception("Ошибка обработки/публикации; задача возвращается в очередь")
+                    logger.exception("Ошибка обработки; задача возвращается в очередь")
                     ch.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
 
             channel.basic_consume(queue=TASKS_QUEUE, on_message_callback=on_message, auto_ack=False)
@@ -145,6 +206,8 @@ def run_worker() -> None:
                     connection.close()
                 except Exception:
                     logger.exception("Ошибка закрытия соединения RabbitMQ")
+
+    relay_thread.join(timeout=5)
 
 
 def handle_shutdown(signum, frame) -> None:
