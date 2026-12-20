@@ -19,6 +19,26 @@ services:
       start_period: 10s
     restart: unless-stopped
 
+  postgres:
+    image: postgres:16-alpine
+    container_name: async-jobs-postgres
+    environment:
+      POSTGRES_DB: async_jobs
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d async_jobs"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+
   service-a:
     build:
       context: ./service-a
@@ -28,10 +48,13 @@ services:
       RABBITMQ_PORT: 5672
       RABBITMQ_USER: app
       RABBITMQ_PASSWORD: app
+      DATABASE_URL: postgresql://app:app@postgres:5432/async_jobs
     ports:
       - "8000:8000"
     depends_on:
       rabbitmq:
+        condition: service_healthy
+      postgres:
         condition: service_healthy
     restart: unless-stopped
 
@@ -44,12 +67,18 @@ services:
       RABBITMQ_PORT: 5672
       RABBITMQ_USER: app
       RABBITMQ_PASSWORD: app
+      DATABASE_URL: postgresql://app:app@postgres:5432/async_jobs
       MIN_PROCESSING_SECONDS: 2.0
       MAX_PROCESSING_SECONDS: 3.0
+      # Для ручной демонстрации компенсации задайте, например, FAIL_TOPIC_CONTAINS: FAIL
+      FAIL_TOPIC_CONTAINS: ""
     depends_on:
       rabbitmq:
+        condition: service_healthy
+      postgres:
         condition: service_healthy
     restart: unless-stopped
 
 volumes:
   rabbitmq_data:
+  postgres_data:

@@ -1,0 +1,31 @@
+flowchart LR
+    C[Клиент]
+    A[Сервис A<br/>FastAPI + saga coordinator]
+    DB[(PostgreSQL<br/>jobs / processed_events / outbox)]
+    RA[Outbox relay A]
+    T[(RabbitMQ<br/>tasks)]
+    B[Сервис B<br/>Worker]
+    DBB[(PostgreSQL<br/>reservations / job_results / outbox)]
+    RB[Outbox relay B]
+    R[(RabbitMQ<br/>results)]
+
+    C -->|POST /jobs| A
+    A -->|Одна транзакция:<br/>jobs + JobAccepted| DB
+    DB --> RA
+    RA -->|JobAccepted| T
+    T --> B
+    B -->|Резерв + ResourcesReserved<br/>одна транзакция| DBB
+    DBB --> RB
+    RB -->|ResourcesReserved| R
+    R --> A
+    A -->|processed_events + ExecuteJob outbox| DB
+    DB --> RA
+    RA -->|ExecuteJob| T
+    T --> B
+    B -->|Результат + JobCompleted<br/>одна транзакция| DBB
+    DBB --> RB
+    RB -->|JobCompleted| R
+    R --> A
+    A -->|Статус DONE| DB
+    C -->|GET /jobs/{id}| A
+    A -->|ACCEPTED / RESERVED / DONE| C
